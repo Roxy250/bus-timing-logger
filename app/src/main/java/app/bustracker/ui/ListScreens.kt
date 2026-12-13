@@ -7,19 +7,26 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -27,6 +34,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.bustracker.AppViewModel
 import app.bustracker.data.Bus
 import app.bustracker.data.BusStop
+import app.bustracker.data.DupPair
+import app.bustracker.data.Duplicates
 import app.bustracker.data.Observation
 import app.bustracker.data.Route
 import app.bustracker.data.TimeFmt
@@ -81,24 +90,70 @@ private fun androidx.compose.foundation.layout.ColumnScope.ObservationList(vm: A
     val list by vm.observations.collectAsStateWithLifecycle()
     val buses by vm.buses.collectAsStateWithLifecycle()
     val routes by vm.routes.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
     var timeTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    var showDupes by rememberSaveable { mutableStateOf(false) }
+    // Groups are collapsed unless opened; the most recent stop starts open.
+    val open = remember { mutableStateMapOf<String, Boolean>() }
+
+    // One group per stop (names compared ignoring case), most recently seen stop first.
+    val groups = remember(list) {
+        list.groupBy { it.busStopName.trim().lowercase() }
+            .values
+            .map { g -> g.sortedByDescending { it.observedAt } }
+            .sortedByDescending { it.first().observedAt }
+    }
+    val window = (if (settings.dupMinutes > 0) settings.dupMinutes else 5) * 60_000L
+    val dupCount = remember(list, window) { Duplicates.pairs(list, window).size }
 
     if (list.isEmpty()) Text("Nothing recorded yet.")
-    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(list, key = { it.id }) { o: Observation ->
-            ItemCard(
-                title = o.busStopName,
-                lines = listOf(
-                    buses.firstOrNull { it.id == o.busId }?.label() ?: "",
-                    routes.firstOrNull { it.id == o.routeId }?.direction() ?: "",
-                    "Passed " + TimeFmt.dateTime(o.observedAt),
-                    coordText(o.latitude, o.longitude, o.accuracy)
-                )
-            ) {
-                TextButton(onClick = { vm.shareObservations(ctx, listOf(o), TimeFmt.fileStamp(o.observedAt)) }) { Text("Share") }
-                TextButton(onClick = { timeTarget = o.id }) { Text("Edit time") }
-                TextButton(onClick = { deleteTarget = o.id }) { Text("Delete") }
+    else OutlinedButton(
+        onClick = { showDupes = true },
+        modifier = Modifier.fillMaxWidth().height(48.dp)
+    ) { Text(if (dupCount > 0) "Check possible duplicates ($dupCount)" else "Check possible duplicates") }
+
+    LazyColumn(Modifier.weight(1f).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        groups.forEachIndexed { index, group ->
+            val stopName = group.first().busStopName
+            val key = stopName.trim().lowercase()
+            val expanded = open[key] ?: (index == 0)
+            item(key = "h_$key") {
+                Card(
+                    Modifier.fillMaxWidth().clickable { open[key] = !expanded },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stopName, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${group.size} ${if (group.size == 1) "bus" else "buses"} · last " +
+                                    TimeFmt.dateTime(group.first().observedAt),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Text(if (expanded) "▾" else "▸", style = MaterialTheme.typography.titleLarge)
+                    }
+                }
+            }
+            if (expanded) {
+                items(group, key = { it.id }) { o: Observation ->
+                    ItemCard(
+                        title = buses.firstOrNull { it.id == o.busId }?.label() ?: "Unknown bus",
+                        lines = listOf(
+                            routes.firstOrNull { it.id == o.routeId }?.direction() ?: "",
+                            "Passed " + TimeFmt.dateTime(o.observedAt),
+                            coordText(o.latitude, o.longitude, o.accuracy)
+                        )
+                    ) {
+                        TextButton(onClick = { vm.shareObservations(ctx, listOf(o), TimeFmt.fileStamp(o.observedAt)) }) { Text("Share") }
+                        TextButton(onClick = { timeTarget = o.id }) { Text("Edit time") }
+                        TextButton(onClick = { deleteTarget = o.id }) { Text("Delete") }
+                    }
+                }
             }
         }
     }
@@ -111,6 +166,69 @@ private fun androidx.compose.foundation.layout.ColumnScope.ObservationList(vm: A
         ConfirmDialog("Delete observation?", "This record will be deleted from this phone.",
             onConfirm = { vm.deleteObservation(id); deleteTarget = null },
             onDismiss = { deleteTarget = null })
+    }
+    if (showDupes) {
+        DuplicatesDialog(
+            pairs = Duplicates.pairs(list, window),
+            windowMinutes = (window / 60_000L).toInt(),
+            busLabel = { o -> buses.firstOrNull { it.id == o.busId }?.label() ?: "Unknown bus" },
+            direction = { o -> routes.firstOrNull { it.id == o.routeId }?.direction() ?: "" },
+            onDelete = { vm.deleteObservation(it) },
+            onClose = { showDupes = false }
+        )
+    }
+}
+
+/** Lists look-alike sightings pair by pair. "Close" keeps everything; deleting is always per record. */
+@Composable
+fun DuplicatesDialog(
+    pairs: List<DupPair>,
+    windowMinutes: Int,
+    busLabel: (Observation) -> String,
+    direction: (Observation) -> String,
+    onDelete: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    var confirm by remember { mutableStateOf<Observation?>(null) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Possible duplicates") },
+        text = {
+            if (pairs.isEmpty()) {
+                Text("Nothing found. No two sightings of the same bus, direction and stop are within $windowMinutes minutes.")
+            } else {
+                LazyColumn(Modifier.heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Text(
+                            "Same bus, direction and stop within $windowMinutes min. Delete one, or leave both if they are real.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    items(pairs, key = { it.a.id + it.b.id }) { p ->
+                        Column {
+                            Text(p.a.busStopName, style = MaterialTheme.typography.titleSmall)
+                            Text(busLabel(p.a) + " · " + direction(p.a), style = MaterialTheme.typography.bodySmall)
+                            listOf(p.a, p.b).forEach { o ->
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(TimeFmt.dateTime(o.observedAt))
+                                    TextButton(onClick = { confirm = o }) { Text("Delete") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Close") } }
+    )
+    confirm?.let { o ->
+        ConfirmDialog("Delete this sighting?", "${o.busStopName} at ${TimeFmt.dateTime(o.observedAt)} will be deleted.",
+            onConfirm = { onDelete(o.id); confirm = null },
+            onDismiss = { confirm = null })
     }
 }
 
@@ -165,7 +283,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.BusList(vm: AppViewMo
     }
     if (edit != null) {
         val initial = list.firstOrNull { it.id == edit }
-        BusDialog(initial, onDismiss = { edit = null }) { vm.saveBus(it); edit = null }
+        BusDialog(initial, existing = list, onDismiss = { edit = null }) { vm.saveBus(it); edit = null }
     }
     list.firstOrNull { it.id == deleteTarget }?.let { b ->
         ConfirmDialog("Delete bus?", "Delete “${b.label()}” from the bus list?",

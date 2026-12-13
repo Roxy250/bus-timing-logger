@@ -44,7 +44,14 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
-fun BusDialog(initial: Bus?, prefill: String = "", onDismiss: () -> Unit, onSave: (Bus) -> Unit) {
+fun BusDialog(
+    initial: Bus?,
+    prefill: String = "",
+    existing: List<Bus> = emptyList(),
+    onDismiss: () -> Unit,
+    onSave: (Bus) -> Unit
+) {
+    var clash by remember { mutableStateOf<Bus?>(null) }
     var reg by remember { mutableStateOf(initial?.regNo ?: "") }
     var name by remember { mutableStateOf(initial?.name ?: prefill) }
     var desc by remember { mutableStateOf(initial?.description ?: "") }
@@ -61,11 +68,33 @@ fun BusDialog(initial: Bus?, prefill: String = "", onDismiss: () -> Unit, onSave
         confirmButton = {
             TextButton(
                 enabled = reg.isNotBlank() || name.isNotBlank(),
-                onClick = { onSave((initial ?: Bus()).copy(regNo = reg.trim(), name = name.trim(), description = desc.trim())) }
+                onClick = {
+                    val bus = (initial ?: Bus()).copy(regNo = reg.trim(), name = name.trim(), description = desc.trim())
+                    val other = existing.firstOrNull { it.id != bus.id && sameBus(it, bus) }
+                    if (other != null) clash = other else onSave(bus)
+                }
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+    clash?.let { other ->
+        ConfirmDialog(
+            title = "Bus already in your list",
+            text = "You already added “${other.label()}”. Add this one anyway?",
+            confirmLabel = "Add anyway",
+            onConfirm = {
+                onSave((initial ?: Bus()).copy(regNo = reg.trim(), name = name.trim(), description = desc.trim()))
+                clash = null
+            },
+            onDismiss = { clash = null }
+        )
+    }
+}
+
+private fun sameBus(a: Bus, b: Bus): Boolean {
+    fun n(s: String) = s.filter { it.isLetterOrDigit() }.lowercase()
+    return if (n(a.regNo).isNotEmpty() && n(b.regNo).isNotEmpty()) n(a.regNo) == n(b.regNo)
+    else n(a.regNo).isEmpty() && n(b.regNo).isEmpty() && n(a.name).isNotEmpty() && n(a.name) == n(b.name)
 }
 
 /** Name only. Coordinates are supplied by the caller when a new stop is created, and never edited here. */

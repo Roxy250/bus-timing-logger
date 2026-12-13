@@ -18,6 +18,7 @@ import app.bustracker.data.BusStop
 import app.bustracker.data.CsvExport
 import app.bustracker.data.CsvFile
 import app.bustracker.data.CsvImport
+import app.bustracker.data.Duplicates
 import app.bustracker.data.ImportPlan
 import app.bustracker.data.Journey
 import app.bustracker.data.JourneyStop
@@ -29,7 +30,9 @@ import app.bustracker.data.Snapshot
 import app.bustracker.data.TimeFmt
 import app.bustracker.location.GpsFix
 import app.bustracker.location.LocationHelper
+import app.bustracker.location.distanceMeters
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +43,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
+
+data class AppSettings(
+    val name: String = "",
+    val nameAsked: Boolean = false,
+    val amoled: Boolean = false,
+    val autoStop: Boolean = false,
+    /** 0 = duplicate warnings off. */
+    val dupMinutes: Int = 5
+)
+
+/** Offered when the bus has come to a halt. Time and fix are from the moment it stopped, not from the tap. */
+class StopPrompt(val time: Long, val fix: GpsFix?)
 
 /** In-progress "Bus Stop" observation. Survives screen rotation because it lives in the ViewModel. */
 class ObsDraft {
@@ -80,6 +95,30 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun stopsFlow(journeyId: String) = dao.stopsForJourneyFlow(journeyId)
 
     val importPlan = MutableStateFlow<ImportPlan?>(null)
+
+    // ------------------------------------------------------------------ settings
+    private val prefs = app.getSharedPreferences("bustracker", Context.MODE_PRIVATE)
+    val settings = MutableStateFlow(
+        AppSettings(
+            name = prefs.getString("name", "") ?: "",
+            nameAsked = prefs.getBoolean("nameAsked", false),
+            amoled = prefs.getBoolean("amoled", false),
+            autoStop = prefs.getBoolean("autoStop", false),
+            dupMinutes = prefs.getInt("dupMinutes", 5)
+        )
+    )
+
+    fun updateSettings(change: (AppSettings) -> AppSettings) {
+        val s = change(settings.value)
+        settings.value = s
+        prefs.edit()
+            .putString("name", s.name).putBoolean("nameAsked", s.nameAsked)
+            .putBoolean("amoled", s.amoled).putBoolean("autoStop", s.autoStop)
+            .putInt("dupMinutes", s.dupMinutes)
+            .apply()
+    }
+
+    private fun dupWindowMs() = settings.value.dupMinutes * 60_000L
 
     init {
         viewModelScope.launch { seedDefaults() }
@@ -144,6 +183,24 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Looks for an earlier sighting of the same bus, direction and stop within the warning window. */
+    fun findDuplicate(onResult: (Observation?) -> Unit) {
+        val d = draft
+        val busId = d.busId
+        val routeId = d.routeId
+        if (busId == null || routeId == null || dupWindowMs() <= 0L) {
+            onResult(null)
+            return
+        }
+        val probe = Observation(
+            busStopId = null, busStopName = d.stopName, latitude = null, longitude = null, accuracy = null,
+            busId = busId, routeId = routeId, observedAt = d.observedAt, capturedAt = 0L, recordedAt = 0L
+        )
+        viewModelScope.launch {
+            onResult(Duplicates.near(dao.observationsNow(), probe, dupWindowMs()))
+        }
+    }
+
     /** Keeps stop and direction, clears the bus, and takes a fresh GPS fix + timestamp. */
     fun recordAnother() {
         val now = System.currentTimeMillis()
@@ -175,11 +232,19 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
      * Timestamp is taken here, synchronously, and the GPS request is started before the database write,
      * so the user can take as long as they like to type the stop name afterwards.
      */
-    fun addJourneyStop(journeyId: String, onCreated: (String) -> Unit) {
+    fun addJourneyStop(
+        journeyId: String,
+        atTime: Long? = null,
+        knownFix: GpsFix? = null,
+        onCreated: (String) -> Unit
+    ) {
         val now = System.currentTimeMillis()
-        val stop = JourneyStop(journeyId = journeyId, eventTime = now, recordedAt = now)
+        val stop = JourneyStop(
+            journeyId = journeyId, eventTime = atTime ?: now, recordedAt = now,
+            latitude = knownFix?.lat, longitude = knownFix?.lon, accuracy = knownFix?.accuracy
+        )
         viewModelScope.launch {
-            val fixJob = async { loc.currentFix() }
+            val fixJob = async { if (knownFix == null) loc.currentFix() else null }
             dao.upsertJourneyStops(listOf(stop))
             onCreated(stop.id)
             val fix = fixJob.await() ?: return@launch
@@ -207,12 +272,83 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun deleteJourney(id: String) = viewModelScope.launch { dao.deleteJourney(id) }
 
     fun endJourney(id: String) {
+        stopWatch()
         val now = System.currentTimeMillis()
         viewModelScope.launch {
             val fix = async { loc.currentFix() }
             dao.endJourney(id, now)
             fix.await()?.let { dao.setEndGps(id, it.lat, it.lon, it.accuracy) }
         }
+    }
+
+    // ------------------------------------------------------------------ automatic stop detection
+
+    /** Current speed in km/h while the stop watch runs, null when unknown. */
+    val liveSpeedKmh = MutableStateFlow<Float?>(null)
+    val stopPrompt = MutableStateFlow<StopPrompt?>(null)
+    private var watchJob: Job? = null
+
+    /**
+     * Runs only while the journey screen is open and visible. Treats the bus as "moving" above ~15 km/h and as
+     * "stopped" once it stays under ~5 km/h for 8 seconds, then offers to add a stop. It will not offer again
+     * until the bus has moved again. Nothing is recorded unless the user taps "Add stop".
+     */
+    fun startWatch(journeyId: String) {
+        if (watchJob?.isActive == true) return
+        watchJob = viewModelScope.launch {
+            var previous: GpsFix? = null
+            var moving = false
+            var slowSince: Long? = null
+            var slowFix: GpsFix? = null
+            loc.updates().collect { fix ->
+                val prev = previous
+                previous = fix
+                val mps = fix.speed ?: if (prev != null && fix.time > prev.time + 500) {
+                    distanceMeters(prev.lat, prev.lon, fix.lat, fix.lon) /
+                            ((fix.time - prev.time) / 1000f)
+                } else null
+                liveSpeedKmh.value = mps?.let { it * 3.6f }
+                if (mps == null || (fix.accuracy ?: 0f) > 50f) return@collect
+
+                stopPrompt.value?.let { if (fix.time - it.time > 120_000L) stopPrompt.value = null }
+
+                when {
+                    mps > MOVING_MPS -> {
+                        moving = true
+                        slowSince = null
+                        slowFix = null
+                    }
+                    mps < STOPPED_MPS && moving -> {
+                        val since = slowSince
+                        if (since == null) {
+                            slowSince = fix.time
+                            slowFix = fix
+                        } else if (fix.time - since >= STOP_HOLD_MS && stopPrompt.value == null) {
+                            moving = false
+                            val t = since
+                            val f = slowFix
+                            slowSince = null
+                            slowFix = null
+                            // Skip if the user already added a stop around this moment.
+                            val recent = dao.stopsForJourneyNow(journeyId).any { kotlin.math.abs(it.eventTime - t) < 60_000L }
+                            if (!recent) stopPrompt.value = StopPrompt(t, f)
+                        }
+                    }
+                    else -> slowSince = null
+                }
+            }
+        }
+    }
+
+    fun stopWatch() {
+        watchJob?.cancel()
+        watchJob = null
+        liveSpeedKmh.value = null
+        stopPrompt.value = null
+    }
+
+    fun dismissStopPrompt() {
+        stopPrompt.value = null
     }
 
     // ------------------------------------------------------------------ export / share
@@ -294,7 +430,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 out
             }
-            importPlan.value = CsvImport.prepare(raws, snapshot())
+            importPlan.value = CsvImport.prepare(raws, snapshot(), dupWindowMs())
         }
     }
 
@@ -303,23 +439,32 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             if (c.moveToFirst()) c.getString(0) else null
         } ?: (uri.lastPathSegment ?: "file.csv")
 
-    fun commitImport() {
+    /** [skipObservationIds]: imported sightings the user chose not to keep after reviewing possible duplicates. */
+    fun commitImport(skipObservationIds: Set<String> = emptySet()) {
         val p = importPlan.value ?: return
+        val keep = p.observations.filter { it.id !in skipObservationIds }
+        val total = p.totalNew - (p.observations.size - keep.size)
         viewModelScope.launch {
             db.withTransaction {
                 dao.upsertBuses(p.buses)
                 dao.upsertBusStops(p.stops)
                 p.routes.forEach { dao.upsertRoutes(listOf(it)) }
-                dao.upsertObservations(p.observations)
+                dao.upsertObservations(keep)
                 dao.upsertJourneys(p.journeys)
                 dao.upsertJourneyStops(p.journeyStops)
             }
             importPlan.value = null
-            toast("Imported ${p.totalNew} records")
+            toast("Imported $total records")
         }
     }
 
     fun clearImport() {
         importPlan.value = null
+    }
+
+    private companion object {
+        const val MOVING_MPS = 4.2f      // ~15 km/h
+        const val STOPPED_MPS = 1.4f     // ~5 km/h
+        const val STOP_HOLD_MS = 8_000L
     }
 }

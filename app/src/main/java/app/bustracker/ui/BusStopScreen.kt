@@ -44,6 +44,7 @@ fun BusStopScreen(vm: AppViewModel, onDone: () -> Unit) {
     var dialog by rememberSaveable { mutableStateOf("") }
     var prefill by rememberSaveable { mutableStateOf("") }
     var saved by remember { mutableStateOf<Observation?>(null) }
+    var dupOf by remember { mutableStateOf<Observation?>(null) }
 
     BackHandler(enabled = step in 1..3) { step-- }
     val title = when (step) {
@@ -142,7 +143,10 @@ fun BusStopScreen(vm: AppViewModel, onDone: () -> Unit) {
                     ) { Text("Use current time") }
                     Spacer(Modifier.weight(1f))
                     BigButton("SAVE") {
-                        vm.saveObservation { obs -> saved = obs; step = 4 }
+                        vm.findDuplicate { dup ->
+                            if (dup == null) vm.saveObservation { obs -> saved = obs; step = 4 }
+                            else { dupOf = dup; dialog = "dup" }
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
@@ -176,12 +180,23 @@ fun BusStopScreen(vm: AppViewModel, onDone: () -> Unit) {
             dialog = ""; step = 1
         }
 
-        "bus" -> BusDialog(null, prefill, onDismiss = { dialog = "" }) { b ->
+        "bus" -> BusDialog(null, prefill, existing = buses, onDismiss = { dialog = "" }) { b ->
             vm.saveBus(b); d.busId = b.id; dialog = ""; step = 2
         }
 
         "route" -> RouteDialog(null, onDismiss = { dialog = "" }) { list ->
             vm.saveRoutes(list); d.routeId = list.first().id; dialog = ""; step = 3
+        }
+
+        "dup" -> dupOf?.let { dup ->
+            ConfirmDialog(
+                title = "Already recorded?",
+                text = "You already recorded this bus at ${d.stopName} at ${TimeFmt.clock(dup.observedAt)}. " +
+                    "Add this one anyway?",
+                confirmLabel = "Add anyway",
+                onConfirm = { dialog = ""; vm.saveObservation { obs -> saved = obs; step = 4 } },
+                onDismiss = { dialog = "" }
+            )
         }
 
         "time" -> EditDateTimeDialog(d.observedAt, onDismiss = { dialog = "" }) { t ->

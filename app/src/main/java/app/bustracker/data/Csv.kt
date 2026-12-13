@@ -200,8 +200,10 @@ class ImportPlan(
     val routes: List<Route>,
     val observations: List<Observation>,
     val journeys: List<Journey>,
-    val journeyStops: List<JourneyStop>
+    val journeyStops: List<JourneyStop>,
+    val possibleDuplicates: List<DupPair> = emptyList()
 ) {
+    val newObservationIds: Set<String> by lazy { observations.mapTo(HashSet()) { it.id } }
     val totalNew: Int
         get() = buses.size + stops.size + routes.size + observations.size + journeys.size + journeyStops.size
     val totalErrors: Int get() = summaries.sumOf { it.errors.size }
@@ -265,7 +267,12 @@ object CsvImport {
         return Parsed(f, kind, null, rows)
     }
 
-    fun prepare(files: List<RawFile>, existing: Snapshot, now: Long = System.currentTimeMillis()): ImportPlan {
+    fun prepare(
+        files: List<RawFile>,
+        existing: Snapshot,
+        dupWindowMs: Long = 0L,
+        now: Long = System.currentTimeMillis()
+    ): ImportPlan {
         val allBuses = existing.buses.toMutableList()
         val allStops = existing.stops.toMutableList()
         val allRoutes = existing.routes.toMutableList()
@@ -436,6 +443,11 @@ object CsvImport {
             }
             summaries.add(FileSummary(p.file.name, p.kind, p.rows.size, added, dupes, errors))
         }
-        return ImportPlan(summaries, newBuses, newStops, newRoutes, newObs, newJourneys, newJStops)
+        val dupes = if (dupWindowMs > 0 && newObs.isNotEmpty()) {
+            val newIds = newObs.mapTo(HashSet()) { it.id }
+            Duplicates.pairs(existing.observations + newObs, dupWindowMs)
+                .filter { it.a.id in newIds || it.b.id in newIds }
+        } else emptyList()
+        return ImportPlan(summaries, newBuses, newStops, newRoutes, newObs, newJourneys, newJStops, dupes)
     }
 }

@@ -88,7 +88,7 @@ fun InsideBusScreen(vm: AppViewModel, onBack: () -> Unit, onStarted: (String) ->
     }
 
     when (dialog) {
-        "bus" -> BusDialog(null, prefill, onDismiss = { dialog = "" }) { b ->
+        "bus" -> BusDialog(null, prefill, existing = buses, onDismiss = { dialog = "" }) { b ->
             vm.saveBus(b); busId = b.id; dialog = ""; step = 1
         }
 

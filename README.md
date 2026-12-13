@@ -92,7 +92,16 @@ Requirements: Android Studio Koala (2024.1) or newer (JDK 17 is bundled), Androi
 
 Dependencies: AGP 8.5.2, Kotlin 2.0.20 (+ Compose compiler plugin, KSP 2.0.20-1.0.25), Compose BOM 2024.09.00, Room 2.6.1, Navigation 2.8.0, Play Services Location 21.3.0. minSdk 26 (Android 8.0), targetSdk 34.
 
-## 8. Known limits / next steps
+## 8. Version 1.1 additions
+
+* **Duplicate warning (Bus Stop):** on SAVE, if the same bus, direction and stop already has a sighting within ±N minutes (Settings: Off / 2 / 5 / 10, default 5), a popup offers *Add anyway* or *Cancel*. Adding a bus whose registration (or name, when there is no registration) already exists also asks first.
+* **Import and merging:** records are matched by id, so re-importing the same file adds nothing. Another person's sightings are added as new rows and appear in time order. Sightings that look like duplicates of existing ones (same bus, direction, stop within the window) are **kept by default** and counted in the preview. *Review them now* lets you skip individual imported rows; *Observations ▸ Check possible duplicates* does the same later on the whole database.
+* **Observations are grouped by stop** (collapsible, most recent stop first).
+* **Settings:** name, AMOLED black mode, auto stop detection, duplicate window.
+* **Greeting:** the app asks for your name on first launch; Home shows "Good evening, <name>" and a one-second hello screen opens the app.
+* **Auto stop detection (Inside Bus, off by default):** while a journey is open and the screen is on, GPS is read every ~3 s and the live speed is shown. After the bus has gone above ~15 km/h and then stays under ~5 km/h for 8 s, a banner offers **Add stop**, using the time and GPS from when it stopped. No repeat prompt until it moves again; skipped if you added a stop within a minute of that moment. The screen is kept on during the journey. It stops when the screen is left or the journey ends. A background version would need a foreground service and background-location permission (not included).
+
+## 9. Known limits / next steps
 
 * Not yet compiled or tested on a device (see top).
 * Observation edit supports time only; to change the stop/bus/direction, delete and re-record.

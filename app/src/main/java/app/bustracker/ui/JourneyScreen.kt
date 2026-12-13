@@ -17,6 +17,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.Button
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +48,11 @@ fun JourneyScreen(vm: AppViewModel, journeyId: String, onBack: () -> Unit) {
     val routes by vm.routes.collectAsStateWithLifecycle()
     val knownStops by vm.stops.collectAsStateWithLifecycle()
     val status by vm.gpsStatus.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val speed by vm.liveSpeedKmh.collectAsStateWithLifecycle()
+    val prompt by vm.stopPrompt.collectAsStateWithLifecycle()
+    val haptic = LocalHapticFeedback.current
+    val view = LocalView.current
 
     var nameTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var timeTarget by rememberSaveable { mutableStateOf<String?>(null) }
@@ -50,6 +62,22 @@ fun JourneyScreen(vm: AppViewModel, journeyId: String, onBack: () -> Unit) {
 
     val j = journey
     val active = j != null && j.endedAt == null
+    val watching = active && settings.autoStop
+
+    // GPS speed is only read while this screen is visible, the journey is open and the setting is on.
+    if (watching) {
+        LifecycleResumeEffect(journeyId) {
+            vm.startWatch(journeyId)
+            onPauseOrDispose { vm.stopWatch() }
+        }
+        DisposableEffect(Unit) {
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = false }
+        }
+    }
+    LaunchedEffect(prompt?.time) {
+        if (prompt != null) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
 
     AppScaffold(title = if (active) "Journey" else "Journey review", onBack = onBack) { pad ->
         Column(Modifier.padding(pad).padding(horizontal = 16.dp).fillMaxSize()) {
@@ -81,7 +109,34 @@ fun JourneyScreen(vm: AppViewModel, journeyId: String, onBack: () -> Unit) {
             }
             if (active) {
                 Spacer(Modifier.height(4.dp))
-                GpsIndicator(status, null)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    GpsIndicator(status, null)
+                    if (watching) {
+                        Text(
+                            speed?.let { String.format(Locale.US, "Speed: %.0f km/h", it) } ?: "Speed: –",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                }
+            }
+            prompt?.let { pr ->
+                Spacer(Modifier.height(8.dp))
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Bus stopped at ${TimeFmt.clock(pr.time)}. Add a stop?", style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                vm.dismissStopPrompt()
+                                // Uses the time and location from when the bus actually stopped.
+                                vm.addJourneyStop(journeyId, pr.time, pr.fix) { rowId -> nameTarget = rowId }
+                            }) { Text("Add stop") }
+                            TextButton(onClick = { vm.dismissStopPrompt() }) { Text("Not a stop") }
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(8.dp))
 

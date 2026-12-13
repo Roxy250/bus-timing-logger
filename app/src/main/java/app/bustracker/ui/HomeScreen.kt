@@ -18,6 +18,9 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,12 +42,14 @@ fun HomeScreen(
     onBusStop: () -> Unit,
     onInsideBus: () -> Unit,
     onResume: (String) -> Unit,
-    onData: () -> Unit
+    onData: () -> Unit,
+    onSettings: () -> Unit
 ) {
     val ctx = LocalContext.current
     val active by vm.activeJourney.collectAsStateWithLifecycle()
     val buses by vm.buses.collectAsStateWithLifecycle()
     val routes by vm.routes.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
 
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -68,11 +73,16 @@ fun HomeScreen(
         }
     }
 
-    AppScaffold(title = "Bus Tracker", onBack = null) { pad ->
+    AppScaffold(
+        title = "Bus Tracker",
+        onBack = null,
+        actions = { TextButton(onClick = onSettings) { Text("Settings") } }
+    ) { pad ->
         Column(
             Modifier.padding(pad).padding(16.dp).fillMaxSize().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            Text(greeting(now, settings.name), style = MaterialTheme.typography.headlineSmall)
             Text(TimeFmt.dateTime(now), style = MaterialTheme.typography.titleMedium)
 
             active?.let { j ->
@@ -109,4 +119,29 @@ fun HomeScreen(
             }
         }
     }
+}
+
+fun greeting(nowMs: Long, name: String): String {
+    val hour = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).hour
+    val part = when {
+        hour < 12 -> "Good morning"
+        hour < 17 -> "Good afternoon"
+        else -> "Good evening"
+    }
+    return if (name.isBlank()) part else "$part, $name"
+}
+
+/** Shown once on first launch. Skipping is fine; the name can be set later in Settings. */
+@Composable
+fun NameDialog(onSave: (String) -> Unit, onSkip: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onSkip,
+        title = { Text("Welcome! What's your name?") },
+        text = {
+            OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Your name") })
+        },
+        confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { onSave(name.trim()) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onSkip) { Text("Skip") } }
+    )
 }
