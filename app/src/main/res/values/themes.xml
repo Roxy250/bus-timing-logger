@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.BusTracker" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFF6F7F9</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#FFF6F7F9</item>
+    </style>
+</resources>
